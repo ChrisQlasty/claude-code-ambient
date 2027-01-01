@@ -223,14 +223,15 @@ class NuphyAir75V3Driver(Driver):
     def timeline(self, effect: AnyEffect) -> Timeline:
         return smooth(render(effect, self.fps), self.options.transition, self.fps)
 
-    def play(self, effect: AnyEffect) -> None:
+    def play(self, effect: AnyEffect, start: float | None = None) -> None:
         if self._original_effect is None:
             # Switching effects takes a moment to verify, so it's done before the effect's clock
-            # starts. The RAM table is painted first, so a stale one never shows.
+            # starts (or eats into a shared one). The RAM table is painted first, so a stale one
+            # never shows.
             first = self.timeline(effect).frames[0]
             self._show(scale(first.color, first.brightness))
             self._enter_custom_effect()
-        super().play(effect)
+        super().play(effect, start)
 
     def apply_frame(self, frame: Frame) -> None:
         self._show(scale(frame.color, frame.brightness))

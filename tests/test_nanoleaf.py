@@ -1,4 +1,5 @@
 import json
+import struct
 from typing import Any
 
 import httpx
@@ -8,7 +9,7 @@ from ambient.config import DeviceConfig
 from ambient.drivers import get_driver
 from ambient.drivers.base import DriverError
 from ambient.drivers.nanoleaf import NanoleafDriver, rgb_to_hsb
-from ambient.effects import RGB, Flash, Solid
+from ambient.effects import RGB, Flash, Pulse, Solid
 from tests.test_drivers import FakeClock
 
 TOKEN = "tok123"
@@ -229,3 +230,94 @@ def test_pair_times_out() -> None:
     with pytest.raises(DriverError, match="timed out"):
         make_driver(device, clock, token=None).pair(timeout=5)
     assert clock.now == 5.0
+
+
+class StreamingNanoleaf(FakeNanoleaf):
+    """Accepts external control, and records what is streamed to it."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.packets: list[bytes] = []
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/effects") and b"extControl" in request.content:
+            self.requests.append((request.method, request.url.path, json.loads(request.content)))
+            self.effect = "*ExtControl*"
+            return httpx.Response(204)
+        return super().handle(request)
+
+    def info(self) -> dict[str, Any]:
+        positions = [{"panelId": 0}, {"panelId": 5}, {"panelId": 300}]
+        return super().info() | {"panelLayout": {"layout": {"positionData": positions}}}
+
+    def colors(self) -> list[tuple[int, ...]]:
+        """The color of each packet, checking that it covers every panel."""
+        colors = []
+        for packet in self.packets:
+            count, *fields = struct.unpack(">H" + "HBBBBH" * 2, packet)
+            assert count == 2
+            assert (fields[0], fields[6]) == (5, 300)
+            assert fields[1:6] == fields[7:12]
+            colors.append(tuple(fields[1:4]))
+        return colors
+
+
+def make_streaming(device: StreamingNanoleaf) -> NanoleafDriver:
+    driver = make_driver(device)
+    driver._send = device.packets.append
+    return driver
+
+
+def test_streams_a_pulse_and_returns_to_the_previous_color_at_once() -> None:
+    device = StreamingNanoleaf(color_mode="hs", effect="*Solid*")
+    device.state |= {"brightness": 80, "hue": 0, "sat": 100}
+    before = device.visible()
+    driver = make_streaming(device)
+    effect = Pulse(color=RGB(0, 200, 0), brightness=40, duration=2)
+
+    state = driver.snapshot()
+    driver.prepare(state, [effect])
+    assert device.colors() == [(0, 0, 0)]
+    requests = len(device.requests)
+    driver.play(effect)
+    assert len(device.requests) == requests  # no slow REST requests while playing
+    # The panels' own 80% brightness dims the stream, so 40% is streamed as half.
+    assert max(device.colors()) == (0, 100, 0)
+    assert device.colors()[1] == (0, 0, 0)
+    driver.restore(state)
+    assert device.colors()[-1] == (255, 0, 0)
+    assert device.visible() == before
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_raises_a_brightness_too_low_for_the_effect(on: bool) -> None:
+    device = StreamingNanoleaf(on=on, color_mode="hs", effect="*Solid*")
+    before = device.visible()
+    driver = make_streaming(device)
+    effect = Solid(color=RGB(0, 0, 255), brightness=90)
+    state = driver.snapshot()
+    driver.prepare(state, [effect])
+    assert (device.state["on"], device.state["brightness"]) == (True, 90)
+    driver.play(effect)
+    assert device.colors()[-1] == (0, 0, 255)
+    driver.restore(state)
+    assert device.visible() == before
+
+
+def test_falls_back_to_rest_when_streaming_is_refused() -> None:
+    class Refusing(StreamingNanoleaf):
+        def handle(self, request: httpx.Request) -> httpx.Response:
+            if b"extControl" in request.content:
+                return httpx.Response(422)
+            return super().handle(request)
+
+    device = Refusing()
+    before = device.visible()
+    driver = make_streaming(device)
+    state = driver.snapshot()
+    driver.prepare(state, [Solid(color=RGB(0, 0, 255))])
+    driver.play(Solid(color=RGB(0, 0, 255)))
+    assert device.packets == []
+    assert device.state["hue"] == 240
+    driver.restore(state)
+    assert device.visible() == before

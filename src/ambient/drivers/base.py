@@ -68,6 +68,12 @@ class Driver(ABC):
     @abstractmethod
     def snapshot(self) -> DeviceState: ...
 
+    def prepare(self, state: DeviceState, effects: list[AnyEffect]) -> None:  # noqa: B027
+        """Do slow setup for ``effects`` before the start shared with other devices.
+
+        ``state`` is what :meth:`restore` will get. The device may already go dark here.
+        """
+
     @abstractmethod
     def apply_frame(self, frame: Frame) -> None: ...
 
@@ -90,10 +96,15 @@ class Driver(ABC):
         """The frames :meth:`play` applies. Drivers can adjust them, e.g. to add fading."""
         return render(effect, self.fps)
 
-    def play(self, effect: AnyEffect) -> None:
-        """Play ``effect``, blocking until it finishes."""
+    def play(self, effect: AnyEffect, start: float | None = None) -> None:
+        """Play ``effect``, blocking until it finishes.
+
+        ``start`` is when it began on this driver's clock, for devices playing in sync: one that
+        is behind skips frames instead of finishing late. Defaults to now.
+        """
         timeline = self.timeline(effect)
-        start = self._clock()
+        if start is None:
+            start = self._clock()
         frames = timeline.frames
         for i, frame in enumerate(frames):
             # A slow device can fall behind; skip frames whose successor is already due so the
