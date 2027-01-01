@@ -134,6 +134,37 @@ def make_driver(
     return driver
 
 
+def test_fades_from_and_back_to_the_onboard_color_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [1000.0]
+    monkeypatch.setattr("time.time", lambda: now[0])
+    device = FakeG102()
+    driver = make_driver(device, cycle=9)
+    driver.restore(driver.snapshot())  # the cycle restarts at magenta
+    now[0] += 9 * 5 + 1.5  # a sixth of a cycle further: red
+
+    state = driver.snapshot()
+    driver.fade_previous(state, 1, out=True)
+    assert device.shown[0][0] > 250 and device.shown[0][1:] == (0, 0)
+    assert device.shown[-1] == OFF
+    driver.play(Pulse(color=RGB(0, 255, 0), duration=1))
+    count = len(device.shown)
+    driver.fade_previous(state, 1, out=False)
+    assert device.shown[-1] == (255, 0, 255)
+    levels = [r for r, _, _ in device.shown[count:]]
+    assert levels == sorted(levels) and len(levels) > 10
+    driver.restore(state)
+    assert device.color is None
+
+
+@pytest.mark.parametrize("options", [{}, {"cycle": 0}])
+def test_switches_at_once_from_an_unknown_onboard_color(options: dict[str, Any]) -> None:
+    device = FakeG102()
+    driver = make_driver(device, **options)
+    driver.fade_previous(driver.snapshot(), 1, out=True)
+    assert device.shown == []
+    assert device.mode == 1
+
+
 def test_registered() -> None:
     assert get_driver("logitech_g102") is LogitechG102Driver
 

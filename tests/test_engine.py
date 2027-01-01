@@ -1,5 +1,6 @@
 import io
 import os
+import threading
 import time
 from typing import Any
 
@@ -9,7 +10,7 @@ from ambient import engine, paths
 from ambient.config import Baseline, Config, DeviceConfig, parse_config
 from ambient.drivers.base import DeviceState, Driver
 from ambient.drivers.console import ConsoleDriver
-from ambient.effects import RGB, Frame, Solid
+from ambient.effects import RGB, AnyEffect, Frame, Pulse, Solid
 
 RED = Solid(color=RGB(255, 0, 0), duration=0.1)
 DESK = DeviceConfig(driver="console", baseline=Baseline(color=RGB(255, 255, 255), brightness=60))
@@ -208,3 +209,84 @@ def test_run_event_without_effects_is_a_noop() -> None:
     outputs = Outputs()
     engine.run_event(Config(), "Stop", driver_factory=outputs)
     assert outputs.out == {}
+
+
+def test_devices_start_together_once_the_slowest_is_ready() -> None:
+    starts: dict[str, float | None] = {}
+    ready: dict[str, float] = {}
+
+    class Slow(ConsoleDriver):
+        def prepare(self, state: DeviceState, effects: list[AnyEffect]) -> None:
+            time.sleep(0.1 if self.device_id == "b" else 0)
+            ready[self.device_id] = time.monotonic()
+
+        def play(self, effect: AnyEffect, start: float | None = None) -> None:
+            starts.setdefault(self.device_id, start)
+
+    def factory(device_id: str, config: DeviceConfig) -> Driver:
+        return Slow(device_id, config, out=io.StringIO())
+
+    config = Config.model_validate(
+        {
+            "devices": {"a": {"driver": "console"}, "b": {"driver": "console"}},
+            "events": {
+                "Stop": [{"device": ["a", "b"], "effect": {"type": "solid", "color": "#f00"}}]
+            },
+        }
+    )
+    engine.run_event(config, "Stop", driver_factory=factory)
+    assert starts["a"] is not None
+    assert starts["a"] == starts["b"]
+    assert starts["a"] >= ready["b"]
+
+
+def test_synced_effects_follow_one_clock() -> None:
+    starts: list[float | None] = []
+
+    class Spy(ConsoleDriver):
+        def play(self, effect: AnyEffect, start: float | None = None) -> None:
+            starts.append(start)
+
+    sync = engine.Rendezvous(["desk"], clock=lambda: 10.0)
+    engine.play_on_device(
+        "desk", DESK, [RED, RED], driver_factory=lambda *a: Spy(*a, out=io.StringIO()), sync=sync
+    )
+    assert starts == [10.0, pytest.approx(10.1)]
+
+
+def test_rendezvous_does_not_wait_for_a_failed_device() -> None:
+    sync = engine.Rendezvous(["a", "b"], timeout=30, clock=lambda: 7.0)
+    threading.Timer(0.02, sync.leave, ["b"]).start()
+    began = time.monotonic()
+    assert sync.arrive("a") == 7.0
+    assert time.monotonic() - began < 5
+
+
+def test_rendezvous_gives_up_on_a_slow_device_which_then_starts_on_its_own() -> None:
+    now = [7.0]
+    sync = engine.Rendezvous(["a", "b"], timeout=0.01, clock=lambda: now[0])
+    assert sync.arrive("a") == 7.0
+    now[0] = 9.0
+    assert sync.arrive("b") == 9.0
+
+
+def test_pulse_fades_around_all_effects_on_one_clock() -> None:
+    calls: list[tuple[str, float | None]] = []
+
+    class Spy(ConsoleDriver):
+        def play(self, effect: AnyEffect, start: float | None = None) -> None:
+            calls.append(("play", start))
+
+        def fade_previous(
+            self, state: DeviceState, duration: float, start: float | None = None, *, out: bool
+        ) -> None:
+            calls.append(("out" if out else "in", start))
+
+    pulse = Pulse(color=RGB(0, 255, 0), duration=2, fade=0.5)
+    driver = Spy("desk", DESK, out=io.StringIO())
+    engine.play_effects(driver, {}, [pulse, pulse], 10.0)
+    assert calls == [("out", 10.0), ("play", 10.5), ("play", 12.5), ("in", 14.5)]
+
+    calls.clear()
+    engine.play_effects(driver, {}, [RED, pulse.model_copy(update={"fade": 0})])
+    assert calls == [("play", None), ("play", None)]

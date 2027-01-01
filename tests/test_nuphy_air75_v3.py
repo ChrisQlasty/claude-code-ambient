@@ -9,7 +9,7 @@ from ambient.config import DeviceConfig
 from ambient.drivers import get_driver, nuphy_air75_v3
 from ambient.drivers.base import DriverError
 from ambient.drivers.nuphy_air75_v3 import CUSTOM_EFFECT, S4, NuphyAir75V3Driver
-from ambient.effects import RGB, Flash, Pulse
+from ambient.effects import RGB, Flash, Frame, Pulse
 from tests.test_drivers import FakeClock
 
 KEY = 0xE9
@@ -120,8 +120,8 @@ class FakeKeyboard:
 def make_driver(device: FakeKeyboard, **options: Any) -> NuphyAir75V3Driver:
     clock = FakeClock()
     config = DeviceConfig.model_validate(
-        # Exact frames by default; fading has its own test.
-        {"driver": "nuphy_air75_v3", "transition": 0, **options}
+        # Exact frames and colors by default; fading and gamma have their own tests.
+        {"driver": "nuphy_air75_v3", "transition": 0, "gamma": 1, **options}
     )
     driver = NuphyAir75V3Driver(
         "keyboard", config, transport=device, sleep=clock.sleep, clock=clock
@@ -485,3 +485,72 @@ def test_s4_timeout() -> None:
     device.silent = True
     with pytest.raises(DriverError, match="no reply to 0xa1"):
         S4(device, timeout=0.5, clock=clock).identify()
+
+
+def test_prepared_effect_hides_both_effect_switches() -> None:
+    device = FakeKeyboard()
+    original = device.table[0]
+    driver = make_driver(device)
+    effect = Flash(color=RGB(0, 255, 96), duration=1)
+
+    state = driver.snapshot()
+    driver.prepare(state, [effect])
+    assert device.effect == CUSTOM_EFFECT
+    assert set(device.shown) == {original}  # looks the same until the shared start
+    driver.play(effect)
+    driver.restore(state)
+
+    # The previous colors are back before the slow switch to the previous effect.
+    assert device.shown[-3:] == [(0, 255, 96), OFF, original]
+    assert device.flash_writes == [(0, CUSTOM_EFFECT), (0, STOCK)]
+    assert not marker_path().exists()
+
+
+def test_preparing_keeps_the_users_own_custom_colors() -> None:
+    device = FakeKeyboard(effect=CUSTOM_EFFECT)
+    original = list(device.table)
+    driver = make_driver(device)
+    effect = Flash(color=RGB(255, 0, 0), duration=1)
+    state = driver.snapshot()
+    driver.prepare(state, [effect])
+    driver.play(effect)
+    driver.restore(state)
+    assert device.table == original
+    assert device.flash_writes == []
+
+
+@pytest.mark.parametrize(
+    ("color", "brightness", "expected"),
+    [
+        (RGB(0, 255, 96), 100, (0, 255, 17)),  # less blue, so it doesn't look cyan
+        (RGB(0, 255, 96), 50, (0, 128, 8)),  # the same mix when dimmer
+        (RGB(0, 128, 48), 100, (0, 128, 8)),
+        (RGB(255, 255, 255), 100, (255, 255, 255)),
+        (RGB(200, 0, 0), 100, (200, 0, 0)),
+        (RGB(0, 0, 0), 100, OFF),
+    ],
+)
+def test_gamma_corrects_the_mix_of_channels_only(
+    color: RGB, brightness: int, expected: tuple[int, int, int]
+) -> None:
+    driver = make_driver(FakeKeyboard(), gamma=2.8)
+    led = driver._led_color(Frame(0, color, brightness))
+    assert all(abs(a - b) <= 1 for a, b in zip(led, expected, strict=True))
+
+
+def test_fades_the_previous_colors_out_and_back() -> None:
+    device = FakeKeyboard()
+    original = device.table[0]
+    driver = make_driver(device)
+    effect = Pulse(color=RGB(0, 255, 0), duration=1)
+    state = driver.snapshot()
+    driver.prepare(state, [effect])
+    driver.fade_previous(state, 1, out=True)
+    blues = [b for _, _, b in device.shown]
+    assert blues == sorted(blues, reverse=True)
+    assert device.shown[-1] == OFF
+    driver.play(effect)
+    driver.fade_previous(state, 1, out=False)
+    assert device.shown[-1] == original
+    driver.restore(state)
+    assert device.flash_writes == [(0, CUSTOM_EFFECT), (0, STOCK)]

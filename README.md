@@ -44,6 +44,7 @@ devices:
     host: 192.168.1.50   # filled in by `pair`
     port: 16021
     token: "..."         # filled in by `pair`
+    transition: 0.5      # seconds to fade into each frame; 0 = sharp
 ```
 
 ### Logitech G102 / G203 LIGHTSYNC
@@ -71,6 +72,7 @@ devices:
     driver: logitech_g102
     baseline: { color: "#ffffff", brightness: 60 }   # only used when G HUB controls the mouse
     transition: 0.25   # seconds to fade into each frame, like Nanoleaf's built-in fading; 0 = sharp
+    cycle: 7.94        # seconds per onboard color cycle, to fade from its current color; 0 = no cycle, switch at once
 ```
 
 ### NuPhy Air75 V3
@@ -98,6 +100,7 @@ devices:
   keyboard:
     driver: nuphy_air75_v3
     transition: 0.25   # seconds to fade into each frame; 0 = sharp
+    gamma: 2.8         # corrects colors that look too pale on these LEDs; 1 = off
 ```
 
 ## Claude Code hooks
@@ -114,7 +117,13 @@ uv run ambient uninstall-hooks
 and is safe to re-run. `ambient fire` reads the hook's JSON from stdin, starts a detached worker that plays the effects,
 and exits within a few tens of milliseconds, silently and always with status 0.
 
-Each device is locked while an effect plays, so overlapping events queue up (for up to 5 s, then they're dropped) instead of
+Devices playing the same event get ready first and then start together, and return to their previous state together. A
+device that isn't ready within 2 s is left to play on its own.
+
+A `pulse` first dims each device's own lights and brings them back afterwards, over `fade` seconds each (default 0.8, added to
+`duration`; 0 switches at once). Nanoleaf scenes can't be dimmed this way, so they switch at once.
+
+Each device is locked while an effect plays, so overlapping events queue up (for up to 10 s, then they're dropped) instead of
 capturing each other's flashes. The device's state before the effect is saved to `~/.cache/ambient/baseline/` until it has
 been restored, so an interrupted effect is still undone by the next one.
 

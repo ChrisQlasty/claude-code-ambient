@@ -15,12 +15,18 @@ The mouse can't report its current lighting, so restoring depends on who was dri
   switched back to onboard mode first, then treated as onboard.
 """
 
+import colorsys
+import json
 import logging
+import re
+import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, ClassVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ambient import paths
 from ambient.config import DeviceConfig
 from ambient.drivers.base import Capability, DeviceState, DiscoveredDevice, Driver, DriverError
 from ambient.drivers.hid import HidapiTransport, HidTransport, import_hid
@@ -56,6 +62,8 @@ PER_KEY_SET_ZONES = 1
 PER_KEY_FRAME_END = 7
 LEDS = (1, 2, 3)  # the mouse's three logo LEDs, set together
 ZONES_END = 0xFF
+
+CYCLE_START_HUE = 300 / 360  # magenta; seen on video after every restore
 
 PROFILES_SET_MODE = 1
 PROFILES_GET_MODE = 2
@@ -148,6 +156,10 @@ class G102Options(BaseModel):
     timeout: float = 1.0
     # Seconds to fade into each frame; the mouse itself switches colors instantly. 0 disables.
     transition: float = Field(default=0.25, ge=0, le=5)
+    # Length in seconds of the onboard color cycle. The mouse can't report its color, so fading
+    # from it relies on the cycle restarting at CYCLE_START_HUE whenever the profile is restored.
+    # 0 for a profile without the stock cycle: the mouse then switches at once.
+    cycle: float = Field(default=7.94, ge=0, le=60)
 
 
 def scale(color: RGB, brightness: int) -> RGB:
@@ -182,6 +194,8 @@ class LogitechG102Driver(Driver):
         self._profiles: int | None = None
         self._in_control = False
         self._last: RGB | None = None
+        self._previous: RGB | None = None
+        self._played = False
 
     def connect(self) -> None:
         if self._transport is None:
@@ -237,7 +251,45 @@ class LogitechG102Driver(Driver):
     def timeline(self, effect: AnyEffect) -> Timeline:
         return smooth(render(effect, self.fps), self.options.transition, self.fps)
 
+    def show_previous(self, state: DeviceState, level: float) -> None:
+        if "profile" not in state:
+            color = scale(RGB.from_hex(state["color"]), state["brightness"])
+        elif self._played:
+            color = self._cycle_color(0)  # where the cycle will restart
+        else:
+            if self._previous is None:
+                restarted = self._read_restart()
+                if not self.options.cycle or restarted is None:
+                    return
+                self._previous = self._cycle_color(time.time() - restarted)
+            color = self._previous
+        if self.options.cycle or "profile" not in state:
+            self._set_color(scale(color, round(level * 100)))
+
+    def _cycle_color(self, elapsed: float) -> RGB:
+        cycles = elapsed / self.options.cycle if self.options.cycle else 0
+        rgb = colorsys.hsv_to_rgb((CYCLE_START_HUE + cycles) % 1, 1, 1)
+        return RGB(*(round(c * 255) for c in rgb))
+
+    def _restart_path(self) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", self.device_id)
+        return paths.cache_dir() / "logitech_g102" / f"{safe}.json"
+
+    def _read_restart(self) -> float | None:
+        try:
+            return float(json.loads(self._restart_path().read_text()))
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _save_restart(self) -> None:
+        try:
+            self._restart_path().parent.mkdir(parents=True, exist_ok=True)
+            self._restart_path().write_text(json.dumps(time.time()))
+        except OSError as exc:
+            log.warning("%s: can't save when the color cycle restarted: %s", self.device_id, exc)
+
     def apply_frame(self, frame: Frame) -> None:
+        self._played = True
         self._set_color(scale(frame.color, frame.brightness))
 
     def restore(self, state: DeviceState) -> None:
@@ -261,8 +313,11 @@ class LogitechG102Driver(Driver):
             if color is None:
                 hidpp.request(self._profiles, PROFILES_SET_CURRENT, profile)
                 hidpp.request(self._profiles, PROFILES_SET_DPI_INDEX, bytes([dpi]))
+                self._save_restart()
         self._in_control = False
         self._last = None
+        self._previous = None
+        self._played = False
 
     @classmethod
     def discover(cls, timeout: float) -> list[DiscoveredDevice]:

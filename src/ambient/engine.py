@@ -6,6 +6,9 @@ before playing and removed only after a successful restore: if a worker dies mid
 next effect restores to that baseline rather than to whatever the dead worker left behind.
 Baselines older than ``BASELINE_MAX_AGE`` are ignored: by then the user has likely changed the
 device by hand, and restoring a days-old state would clobber that.
+
+Devices playing the same event meet at a :class:`Rendezvous` once each is ready, then follow one
+clock, so they start, and are restored, together despite different connection times.
 """
 
 import contextlib
@@ -14,8 +17,9 @@ import json
 import logging
 import os
 import re
+import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -23,15 +27,60 @@ from ambient import paths
 from ambient.config import Config, DeviceConfig, EventName
 from ambient.drivers import get_driver
 from ambient.drivers.base import DeviceState, Driver
-from ambient.effects import AnyEffect
+from ambient.effects import AnyEffect, Pulse
 
 log = logging.getLogger(__name__)
 
-LOCK_TIMEOUT = 5.0
+LOCK_TIMEOUT = 10.0
 BASELINE_MAX_AGE = 300.0
 _LOCK_POLL = 0.05
+# How long ready devices wait for a slow or busy one before starting without it.
+RENDEZVOUS_TIMEOUT = 2.0
 
 DriverFactory = Callable[[str, DeviceConfig], Driver]
+
+
+class Rendezvous:
+    """Where an event's devices wait for each other to agree on a common start time."""
+
+    def __init__(
+        self,
+        device_ids: Iterable[str],
+        *,
+        timeout: float = RENDEZVOUS_TIMEOUT,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._pending = set(device_ids)
+        self._timeout = timeout
+        self._clock = clock
+        self._changed = threading.Condition()
+        self._start: float | None = None
+
+    def arrive(self, device_id: str) -> float:
+        """Wait for the others, then return the start time (now, for a device that's too late)."""
+        with self._changed:
+            if self._start is not None:
+                return self._clock()
+            self._remove(device_id)
+            self._changed.wait_for(lambda: self._start is not None, self._timeout)
+            if self._start is None:
+                self._release()
+            assert self._start is not None
+            return self._start
+
+    def leave(self, device_id: str) -> None:
+        """Stop the others from waiting for a device that failed. No-op once it arrived."""
+        with self._changed:
+            self._remove(device_id)
+
+    def _remove(self, device_id: str) -> None:
+        self._pending.discard(device_id)
+        if not self._pending and self._start is None:
+            self._release()
+
+    def _release(self) -> None:
+        self._start = self._clock()
+        self._changed.notify_all()
 
 
 def default_driver_factory(device_id: str, config: DeviceConfig) -> Driver:
@@ -60,6 +109,7 @@ def run_event(
         log.info("%s: no effects configured", event)
         return
     log.info("%s: playing on %s", event, ", ".join(plan))
+    sync = Rendezvous(plan)
     with ThreadPoolExecutor(max_workers=len(plan)) as pool:
         for device_id, effects in plan.items():
             pool.submit(
@@ -69,6 +119,7 @@ def run_event(
                 effects,
                 driver_factory=driver_factory,
                 lock_timeout=lock_timeout,
+                sync=sync,
             )
 
 
@@ -81,21 +132,30 @@ def play_on_device(
     lock_timeout: float = LOCK_TIMEOUT,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    sync: Rendezvous | None = None,
 ) -> bool:
-    """Lock, snapshot (or reuse the baseline), play, restore. False if dropped or failed."""
+    """Lock, snapshot (or reuse the baseline), play, restore. False if dropped or failed.
+
+    With ``sync``, playing starts together with the other devices that share it.
+    """
     try:
         with device_lock(device_id, lock_timeout, sleep=sleep, clock=clock) as acquired:
             if not acquired:
                 log.warning("%s: busy for %.1fs, dropping effect", device_id, lock_timeout)
                 return False
-            _play_locked(device_id, driver_factory(device_id, device_config), effects)
+            _play_locked(device_id, driver_factory(device_id, device_config), effects, sync)
             return True
     except Exception:
         log.exception("%s: effect failed", device_id)
         return False
+    finally:
+        if sync is not None:
+            sync.leave(device_id)
 
 
-def _play_locked(device_id: str, driver: Driver, effects: list[AnyEffect]) -> None:
+def _play_locked(
+    device_id: str, driver: Driver, effects: list[AnyEffect], sync: Rendezvous | None
+) -> None:
     driver.connect()
     try:
         state = load_baseline(device_id)
@@ -105,14 +165,34 @@ def _play_locked(device_id: str, driver: Driver, effects: list[AnyEffect]) -> No
         else:
             log.warning("%s: restoring to a baseline left by an interrupted effect", device_id)
         try:
-            for effect in effects:
-                driver.play(effect)
+            driver.prepare(state, effects)
+            start = None if sync is None else sync.arrive(device_id)
+            play_effects(driver, state, effects, start)
         finally:
             driver.restore(state)
             # Only after a successful restore; otherwise the next effect retries restoring it.
             clear_baseline(device_id)
     finally:
         driver.close()
+
+
+def play_effects(
+    driver: Driver, state: DeviceState, effects: list[AnyEffect], start: float | None = None
+) -> None:
+    """Play ``effects`` on a prepared driver, fading the lights in ``state`` out and back in."""
+    if fade := _fade(effects[:1]):
+        driver.fade_previous(state, fade, start, out=True)
+        start = None if start is None else start + fade
+    for effect in effects:
+        driver.play(effect, start)
+        if start is not None:
+            start += effect.duration
+    if fade := _fade(effects[-1:]):
+        driver.fade_previous(state, fade, start, out=False)
+
+
+def _fade(effects: list[AnyEffect]) -> float:
+    return sum(effect.fade for effect in effects if isinstance(effect, Pulse))
 
 
 def _safe_name(device_id: str) -> str:

@@ -60,6 +60,8 @@ RENDERED_PER_READ = 54
 # The firmware applies a state write after a moment; reading back earlier returns the old one.
 SETTLE = 0.12
 SETTLE_READS = 5
+# Switching effects right after painting keys keeps the paint from ever showing.
+PAINT_SETTLE = 0.1
 
 
 class S4:
@@ -154,6 +156,9 @@ class NuphyOptions(BaseModel):
     timeout: float = 1.0
     # Seconds to fade into each frame; the keys themselves switch colors instantly. 0 disables.
     transition: float = Field(default=0.25, ge=0, le=5)
+    # The LEDs show weak channels too strongly (#00ff60 looks cyan, orange looks yellow). The
+    # default was matched on video to other devices showing the same colors. 1 disables.
+    gamma: float = Field(default=2.8, ge=1, le=5)
 
 
 def scale(color: RGB, brightness: int) -> RGB:
@@ -185,6 +190,7 @@ class NuphyAir75V3Driver(Driver):
         self._s4: S4 | None = None
         self._profile = 0
         self._original_effect: int | None = None
+        self._original_colors: bytes | None = None
         self._last: RGB | None = None
 
     def connect(self) -> None:
@@ -220,20 +226,41 @@ class NuphyAir75V3Driver(Driver):
             state["colors"] = self._read_colors().hex()
         return state
 
+    def prepare(self, state: DeviceState, effects: list[AnyEffect]) -> None:
+        # Switching effects shows after an unpredictable 30-130 ms, but painting keys is instant.
+        # So the custom effect is entered showing a copy of the current colors, and restore()
+        # paints that copy back before switching, which hides both switches.
+        if self._read_effect(self._profile) != CUSTOM_EFFECT:
+            self._original_colors = self._read_colors()
+            self._paint(self._original_colors)
+        self._enter_custom_effect()
+
     def timeline(self, effect: AnyEffect) -> Timeline:
         return smooth(render(effect, self.fps), self.options.transition, self.fps)
 
-    def play(self, effect: AnyEffect) -> None:
+    def play(self, effect: AnyEffect, start: float | None = None) -> None:
         if self._original_effect is None:
-            # Switching effects takes a moment to verify, so it's done before the effect's clock
-            # starts. The RAM table is painted first, so a stale one never shows.
+            # Not prepared. Switching effects takes a moment to verify, so it's done before the
+            # effect's clock starts. The RAM table is painted first, so a stale one never shows.
             first = self.timeline(effect).frames[0]
-            self._show(scale(first.color, first.brightness))
+            self._show(self._led_color(first))
             self._enter_custom_effect()
-        super().play(effect)
+        super().play(effect, start)
+
+    def show_previous(self, state: DeviceState, level: float) -> None:
+        colors = bytes.fromhex(state["colors"]) if "colors" in state else self._original_colors
+        if colors is not None:
+            self._paint(bytes(round(c * level) for c in colors))
+            self._last = None
 
     def apply_frame(self, frame: Frame) -> None:
-        self._show(scale(frame.color, frame.brightness))
+        self._show(self._led_color(frame))
+
+    def _led_color(self, frame: Frame) -> RGB:
+        # Only the mix of channels is corrected, so fades keep the same curve as other devices.
+        peak = max(frame.color) or 1
+        corrected = RGB(*(round(peak * (c / peak) ** self.options.gamma) for c in frame.color))
+        return scale(corrected, frame.brightness)
 
     def restore(self, state: DeviceState) -> None:
         try:
@@ -250,9 +277,13 @@ class NuphyAir75V3Driver(Driver):
             self._clear_marker(self._profile)
         if colors is not None:
             self._paint(colors)
+        elif self._original_colors is not None:
+            self._paint(self._original_colors)
+            self._sleep(PAINT_SETTLE)
         self._set_effect(profile, effect)
         self._clear_marker(profile)
         self._original_effect = None
+        self._original_colors = None
         self._last = None
 
     @classmethod
