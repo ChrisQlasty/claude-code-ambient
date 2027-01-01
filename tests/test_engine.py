@@ -10,7 +10,7 @@ from ambient import engine, paths
 from ambient.config import Baseline, Config, DeviceConfig, parse_config
 from ambient.drivers.base import DeviceState, Driver
 from ambient.drivers.console import ConsoleDriver
-from ambient.effects import RGB, AnyEffect, Frame, Solid
+from ambient.effects import RGB, AnyEffect, Frame, Pulse, Solid
 
 RED = Solid(color=RGB(255, 0, 0), duration=0.1)
 DESK = DeviceConfig(driver="console", baseline=Baseline(color=RGB(255, 255, 255), brightness=60))
@@ -268,3 +268,25 @@ def test_rendezvous_gives_up_on_a_slow_device_which_then_starts_on_its_own() -> 
     assert sync.arrive("a") == 7.0
     now[0] = 9.0
     assert sync.arrive("b") == 9.0
+
+
+def test_pulse_fades_around_all_effects_on_one_clock() -> None:
+    calls: list[tuple[str, float | None]] = []
+
+    class Spy(ConsoleDriver):
+        def play(self, effect: AnyEffect, start: float | None = None) -> None:
+            calls.append(("play", start))
+
+        def fade_previous(
+            self, state: DeviceState, duration: float, start: float | None = None, *, out: bool
+        ) -> None:
+            calls.append(("out" if out else "in", start))
+
+    pulse = Pulse(color=RGB(0, 255, 0), duration=2, fade=0.5)
+    driver = Spy("desk", DESK, out=io.StringIO())
+    engine.play_effects(driver, {}, [pulse, pulse], 10.0)
+    assert calls == [("out", 10.0), ("play", 10.5), ("play", 12.5), ("in", 14.5)]
+
+    calls.clear()
+    engine.play_effects(driver, {}, [RED, pulse.model_copy(update={"fade": 0})])
+    assert calls == [("play", None), ("play", None)]

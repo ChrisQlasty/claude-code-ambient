@@ -86,6 +86,9 @@ class Pulse(_EffectBase):
 
     type: Literal["pulse"] = "pulse"
     times: int = Field(default=1, ge=1, le=50)
+    # Seconds to dim the device's previous lights before, and to bring them back after. Added to
+    # ``duration``. 0 switches at once.
+    fade: float = Field(default=0.8, ge=0, le=5)
 
 
 AnyEffect = Solid | Flash | Pulse

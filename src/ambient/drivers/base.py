@@ -1,5 +1,6 @@
 """Driver interface shared by all devices."""
 
+import math
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -12,6 +13,8 @@ from ambient.effects import DEFAULT_FPS, AnyEffect, Frame, Timeline, render
 
 # Opaque, JSON-serializable per-driver state, so it can be persisted as a baseline.
 DeviceState = dict[str, Any]
+
+FADE_FPS = 30
 
 
 class DriverError(Exception):
@@ -92,6 +95,30 @@ class Driver(ABC):
     def pair(self, timeout: float) -> dict[str, Any]:
         """Obtain credentials, returned as config fields to store for this device."""
         raise DriverError(f"the {self.name} driver doesn't need pairing")
+
+    def show_previous(self, state: DeviceState, level: float) -> None:  # noqa: B027
+        """Show the lights saved in ``state``, dimmed to ``level`` (0-1).
+
+        Only called between :meth:`prepare` and :meth:`restore`. Devices that can't are left as
+        they are, so they switch at once while others fade.
+        """
+
+    def fade_previous(
+        self, state: DeviceState, duration: float, start: float | None = None, *, out: bool
+    ) -> None:
+        """Dim the previous lights to dark (``out``) or bring them back, over ``duration``."""
+        if start is None:
+            start = self._clock()
+        steps = max(1, round(duration * FADE_FPS))
+        for step in range(1, steps + 1):
+            due = start + duration * (step - 1) / steps
+            if step < steps and self._clock() >= due + duration / steps:
+                continue
+            self._wait_until(due)
+            # Raised cosine, like a pulse: smooth at both ends.
+            level = (1 - math.cos(math.pi * step / steps)) / 2
+            self.show_previous(state, 1 - level if out else level)
+        self._wait_until(start + duration)
 
     def timeline(self, effect: AnyEffect) -> Timeline:
         """The frames :meth:`play` applies. Drivers can adjust them, e.g. to add fading."""

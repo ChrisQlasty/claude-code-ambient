@@ -536,3 +536,21 @@ def test_gamma_corrects_the_mix_of_channels_only(
     driver = make_driver(FakeKeyboard(), gamma=2.8)
     led = driver._led_color(Frame(0, color, brightness))
     assert all(abs(a - b) <= 1 for a, b in zip(led, expected, strict=True))
+
+
+def test_fades_the_previous_colors_out_and_back() -> None:
+    device = FakeKeyboard()
+    original = device.table[0]
+    driver = make_driver(device)
+    effect = Pulse(color=RGB(0, 255, 0), duration=1)
+    state = driver.snapshot()
+    driver.prepare(state, [effect])
+    driver.fade_previous(state, 1, out=True)
+    blues = [b for _, _, b in device.shown]
+    assert blues == sorted(blues, reverse=True)
+    assert device.shown[-1] == OFF
+    driver.play(effect)
+    driver.fade_previous(state, 1, out=False)
+    assert device.shown[-1] == original
+    driver.restore(state)
+    assert device.flash_writes == [(0, CUSTOM_EFFECT), (0, STOCK)]

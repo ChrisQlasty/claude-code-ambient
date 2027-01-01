@@ -321,3 +321,18 @@ def test_falls_back_to_rest_when_streaming_is_refused() -> None:
     assert device.state["hue"] == 240
     driver.restore(state)
     assert device.visible() == before
+
+
+def test_fades_the_previous_color_out_and_back() -> None:
+    device = StreamingNanoleaf(color_mode="hs", effect="*Solid*")
+    device.state |= {"brightness": 80, "hue": 0, "sat": 100}
+    driver = make_streaming(device)
+    effect = Pulse(color=RGB(0, 200, 0), brightness=40)
+    state = driver.snapshot()
+    driver.prepare(state, [effect])
+    driver.fade_previous(state, 1, out=True)
+    reds = [r for r, _, _ in device.colors()]
+    assert reds[0] == 255 and reds == sorted(reds, reverse=True)
+    assert device.colors()[-1] == (0, 0, 0)
+    driver.fade_previous(state, 1, out=False)
+    assert device.colors()[-1] == (255, 0, 0)

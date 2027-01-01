@@ -27,11 +27,11 @@ from ambient import paths
 from ambient.config import Config, DeviceConfig, EventName
 from ambient.drivers import get_driver
 from ambient.drivers.base import DeviceState, Driver
-from ambient.effects import AnyEffect
+from ambient.effects import AnyEffect, Pulse
 
 log = logging.getLogger(__name__)
 
-LOCK_TIMEOUT = 5.0
+LOCK_TIMEOUT = 10.0
 BASELINE_MAX_AGE = 300.0
 _LOCK_POLL = 0.05
 # How long ready devices wait for a slow or busy one before starting without it.
@@ -167,16 +167,32 @@ def _play_locked(
         try:
             driver.prepare(state, effects)
             start = None if sync is None else sync.arrive(device_id)
-            for effect in effects:
-                driver.play(effect, start)
-                if start is not None:
-                    start += effect.duration
+            play_effects(driver, state, effects, start)
         finally:
             driver.restore(state)
             # Only after a successful restore; otherwise the next effect retries restoring it.
             clear_baseline(device_id)
     finally:
         driver.close()
+
+
+def play_effects(
+    driver: Driver, state: DeviceState, effects: list[AnyEffect], start: float | None = None
+) -> None:
+    """Play ``effects`` on a prepared driver, fading the lights in ``state`` out and back in."""
+    if fade := _fade(effects[:1]):
+        driver.fade_previous(state, fade, start, out=True)
+        start = None if start is None else start + fade
+    for effect in effects:
+        driver.play(effect, start)
+        if start is not None:
+            start += effect.duration
+    if fade := _fade(effects[-1:]):
+        driver.fade_previous(state, fade, start, out=False)
+
+
+def _fade(effects: list[AnyEffect]) -> float:
+    return sum(effect.fade for effect in effects if isinstance(effect, Pulse))
 
 
 def _safe_name(device_id: str) -> str:

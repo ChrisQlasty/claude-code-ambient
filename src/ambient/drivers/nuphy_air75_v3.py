@@ -247,6 +247,12 @@ class NuphyAir75V3Driver(Driver):
             self._enter_custom_effect()
         super().play(effect, start)
 
+    def show_previous(self, state: DeviceState, level: float) -> None:
+        colors = bytes.fromhex(state["colors"]) if "colors" in state else self._original_colors
+        if colors is not None:
+            self._paint(bytes(round(c * level) for c in colors))
+            self._last = None
+
     def apply_frame(self, frame: Frame) -> None:
         self._show(self._led_color(frame))
 

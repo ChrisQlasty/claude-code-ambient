@@ -181,6 +181,11 @@ class NanoleafDriver(Driver):
         self._request("PUT", "/state", body)
         self._color = None
 
+    def show_previous(self, state: DeviceState, level: float) -> None:
+        color = state_color(state)
+        if self._streaming and color is not None:
+            self._stream(_scale(color, level * state["brightness"] / max(1, self._brightness)))
+
     def _stream(self, color: RGB) -> None:
         if self._send is None:
             self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
