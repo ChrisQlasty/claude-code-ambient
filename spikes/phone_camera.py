@@ -1,6 +1,7 @@
 """Use a phone on the same Wi-Fi as a remote-controlled camera for filming effects.
 
     uv run python spikes/phone_camera.py serve --dir DIR      # prints the URL to open on the phone
+    uv run python spikes/phone_camera.py set --dir DIR '[{"exposureMode": "manual"}]'
     uv run python spikes/phone_camera.py take --dir DIR -- uv run ambient simulate Stop
 
 `take` starts recording on the phone, runs the command, stops, and prints the saved clip's path.
@@ -20,6 +21,7 @@ import sys
 import threading
 import time
 import urllib.request
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -41,24 +43,31 @@ button{font-size:20px;padding:14px 28px;margin:12px;border-radius:10px;border:0}
 <script>
 const $ = id => document.getElementById(id);
 const say = (text, rec) => { $('s').textContent = text; $('s').className = rec ? 'rec' : ''; };
+const PAGE_ID = '__PAGE_ID__';
 let stream, recorder, state = 'ready', take = 0, info = {};
 async function wake() { try { await navigator.wakeLock.request('screen'); } catch (e) {} }
-// Auto exposure and white balance would hide the brightness and color changes being measured.
-async function lock() {
+// Auto exposure and white balance hide the brightness and color changes being measured, but what
+// a phone accepts varies (some go black in manual mode), so the constraints are set remotely.
+let applied = 0;
+async function configure(version, constraints) {
+  applied = version;
   const track = stream.getVideoTracks()[0];
-  const caps = track.getCapabilities ? track.getCapabilities() : {};
-  info.locked = [];
-  for (const mode of ['exposureMode', 'whiteBalanceMode', 'focusMode']) {
-    if (!(caps[mode] || []).includes('manual')) continue;
-    try { await track.applyConstraints({advanced: [{[mode]: 'manual'}]}); info.locked.push(mode); }
-    catch (e) {}
+  info.error = null;
+  for (const c of constraints) {
+    try { await track.applyConstraints({advanced: [c]}); } catch (e) { info.error = String(e); }
   }
+  report();
+}
+function report() {
+  const track = stream.getVideoTracks()[0];
+  info.applied = applied;
   info.settings = track.getSettings();
+  info.caps = track.getCapabilities ? track.getCapabilities() : {};
 }
 async function start(id) {
   take = id;
   state = 'starting';
-  await lock();
+  report();
   const type = ['video/mp4', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
   const chunks = [];
   recorder = new MediaRecorder(stream, {mimeType: type, videoBitsPerSecond: 12e6});
@@ -77,13 +86,15 @@ async function start(id) {
 async function poll() {
   try {
     const r = await fetch('poll', {method: 'POST', body: JSON.stringify({state, take, info})});
-    const want = (await r.json()).take;
+    const {take: want, version, constraints, page} = await r.json();
+    if (page !== PAGE_ID && state === 'ready') { location.reload(); return; }
+    if (version !== applied && state === 'ready') await configure(version, constraints);
     if (want && want !== take && state === 'ready') await start(want);
     else if (!want && state === 'recording') { state = 'stopping'; recorder.stop(); }
   } catch (e) { state = state === 'starting' ? 'ready' : state; say('Problem: ' + e); }
   setTimeout(poll, 250);
 }
-$('b').onclick = async () => {
+const open = async () => {
   try {
     stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {
       facingMode: 'environment', width: {ideal: 1280}, height: {ideal: 720},
@@ -91,12 +102,15 @@ $('b').onclick = async () => {
   } catch (e) { say('No camera: ' + e); return; }
   $('v').srcObject = stream;
   $('b').remove();
+  sessionStorage.auto = 1;
   info.agent = navigator.userAgent;
   document.addEventListener('visibilitychange', wake);
   wake();
   say('Connected. Prop the phone up and keep this page open.');
   poll();
 };
+$('b').onclick = open;
+if (sessionStorage.auto) open();  // reloaded remotely
 </script>"""
 
 
@@ -108,13 +122,22 @@ class Camera:
         self.lock = threading.Lock()
         self.next_take = int(time.time())  # unique across restarts, so clips aren't overwritten
         self.want = 0
+        self.page = secrets.token_hex(4)  # a new one makes the phone reload the page
+        self.version = 0
+        self.constraints: list[dict[str, Any]] = []
         self.seen = 0.0
         self.phone: dict[str, Any] = {}
         self.clips: dict[int, str] = {}
 
     def status(self) -> dict[str, Any]:
         online = time.monotonic() - self.seen < PHONE_TIMEOUT
-        return {"online": online, "phone": self.phone, "want": self.want, "clips": self.clips}
+        return {
+            "online": online,
+            "phone": self.phone,
+            "want": self.want,
+            "version": self.version,
+            "clips": self.clips,
+        }
 
 
 def make_handler(camera: Camera, token: str) -> type[BaseHTTPRequestHandler]:
@@ -146,7 +169,11 @@ def make_handler(camera: Camera, token: str) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             route = self._route()
             if route == "":
-                self._reply(200, PAGE.encode(), "text/html; charset=utf-8")
+                self._reply(
+                    200,
+                    PAGE.replace("__PAGE_ID__", camera.page).encode(),
+                    "text/html; charset=utf-8",
+                )
             elif route is not None:
                 self._json({}, 404)
 
@@ -161,16 +188,30 @@ def make_handler(camera: Camera, token: str) -> type[BaseHTTPRequestHandler]:
             elif route == "poll":
                 camera.phone = json.loads(self.rfile.read(size))
                 camera.seen = time.monotonic()
-                self._json({"take": camera.want})
+                self._json(
+                    {
+                        "take": camera.want,
+                        "version": camera.version,
+                        "constraints": camera.constraints,
+                        "page": camera.page,
+                    }
+                )
             elif route.startswith("clip/") and route[5:].isdigit():
                 self._save(int(route[5:]), size)
-            elif route in ("start", "stop", "status") and self.client_address[0] == "127.0.0.1":
+            elif (
+                route in ("start", "stop", "status", "set")
+                and self.client_address[0] == "127.0.0.1"
+            ):
+                body = self.rfile.read(size)
                 with camera.lock:
                     if route == "start":
                         camera.next_take += 1
                         camera.want = camera.next_take
                     elif route == "stop":
                         camera.want = 0
+                    elif route == "set":
+                        camera.constraints = json.loads(body)
+                        camera.version = time.time_ns() // 1_000_000
                     self._json(camera.status())
             else:
                 self._json({}, 404)
@@ -201,18 +242,21 @@ def lan_ip() -> str:
 def serve(folder: Path, port: int) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     folder.chmod(0o700)
-    ip, token = lan_ip(), secrets.token_hex(5)
+    ip, session = lan_ip(), folder / "session.json"
+    # Kept across restarts, so the page open on the phone stays valid.
+    token = json.loads(session.read_text())["token"] if session.exists() else secrets.token_hex(5)
     cert, key = folder / "cert.pem", folder / "key.pem"
-    subprocess.run(
-        [
-            *("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "7"),
-            *("-subj", "/CN=ambient-camera"),
-            *("-addext", f"subjectAltName=IP:{ip},IP:127.0.0.1"),
-            *("-keyout", str(key), "-out", str(cert)),
-        ],
-        check=True,
-        capture_output=True,
-    )
+    if not cert.exists():
+        subprocess.run(
+            [
+                *("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "7"),
+                *("-subj", "/CN=ambient-camera"),
+                *("-addext", f"subjectAltName=IP:{ip},IP:127.0.0.1"),
+                *("-keyout", str(key), "-out", str(cert)),
+            ],
+            check=True,
+            capture_output=True,
+        )
     server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(Camera(folder), token))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
@@ -220,23 +264,31 @@ def serve(folder: Path, port: int) -> None:
     server.socket = context.wrap_socket(
         server.socket, server_side=True, do_handshake_on_connect=False
     )
-    session = folder / "session.json"
-    session.write_text(json.dumps({"url": f"https://127.0.0.1:{port}/{token}/"}))
+    session.write_text(json.dumps({"url": f"https://127.0.0.1:{port}/{token}/", "token": token}))
     session.chmod(0o600)
     print(f"Open on the phone: https://{ip}:{port}/{token}/", flush=True)
     server.serve_forever()
 
 
-def take(folder: Path, command: list[str], margin: float) -> int:
+Call = Callable[..., dict[str, Any]]
+
+
+def connect(folder: Path) -> Call:
     base = json.loads((folder / "session.json").read_text())["url"]
     context = ssl.create_default_context(cafile=str(folder / "cert.pem"))
 
-    def call(route: str) -> dict[str, Any]:
-        request = urllib.request.Request(base + route, data=b"", method="POST")
+    def call(route: str, data: Any = None) -> dict[str, Any]:
+        request = urllib.request.Request(
+            base + route, data=json.dumps(data).encode(), method="POST"
+        )
         with urllib.request.urlopen(request, context=context, timeout=10) as response:
-            data: dict[str, Any] = json.load(response)
-            return data
+            reply: dict[str, Any] = json.load(response)
+            return reply
 
+    return call
+
+
+def waiter(call: Call) -> Call:
     def wait(check: Any, what: str, timeout: float) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -245,6 +297,24 @@ def take(folder: Path, command: list[str], margin: float) -> int:
             time.sleep(0.1)
         raise SystemExit(f"timed out waiting for {what}: {call('status')}")
 
+    return wait
+
+
+def configure(folder: Path, constraints: list[dict[str, Any]]) -> None:
+    """Apply camera constraints on the phone, in order, and print what it reports back."""
+    call = connect(folder)
+    call("set", constraints)
+    applied = waiter(call)(
+        lambda s: s["online"] and s["phone"].get("info", {}).get("applied") == s["version"],
+        "the phone",
+        10,
+    )
+    print(json.dumps(applied["phone"]["info"]))
+
+
+def take(folder: Path, command: list[str], margin: float) -> int:
+    call = connect(folder)
+    wait = waiter(call)
     wait(lambda s: s["online"] and s["phone"].get("state") == "ready", "the phone", 10)
     number = call("start")["want"]
     try:
@@ -266,17 +336,22 @@ def take(folder: Path, command: list[str], margin: float) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0] if __doc__ else None)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("serve", "take"):
+    for name in ("serve", "take", "set"):
         sub = commands.add_parser(name)
         sub.add_argument("--dir", type=Path, required=True, help="where clips are saved")
         if name == "serve":
             sub.add_argument("--port", type=int, default=8443)
+        elif name == "set":
+            sub.add_argument("constraints", type=json.loads, help="JSON list of constraints")
         else:
             sub.add_argument("--margin", type=float, default=1.5, help="seconds before and after")
             sub.add_argument("command", nargs="*")
     args = parser.parse_args()
     if args.action == "take":
         sys.exit(take(args.dir, args.command, args.margin))
+    if args.action == "set":
+        configure(args.dir, args.constraints)
+        return
     if not shutil.which("openssl"):
         sys.exit("openssl is required")
     serve(args.dir, args.port)
