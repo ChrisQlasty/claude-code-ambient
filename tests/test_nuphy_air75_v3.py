@@ -485,3 +485,35 @@ def test_s4_timeout() -> None:
     device.silent = True
     with pytest.raises(DriverError, match="no reply to 0xa1"):
         S4(device, timeout=0.5, clock=clock).identify()
+
+
+def test_prepared_effect_hides_both_effect_switches() -> None:
+    device = FakeKeyboard()
+    original = device.table[0]
+    driver = make_driver(device)
+    effect = Flash(color=RGB(0, 255, 96), duration=1)
+
+    state = driver.snapshot()
+    driver.prepare(state, [effect])
+    assert device.effect == CUSTOM_EFFECT
+    assert set(device.shown) == {original}  # looks the same until the shared start
+    driver.play(effect)
+    driver.restore(state)
+
+    # The previous colors are back before the slow switch to the previous effect.
+    assert device.shown[-3:] == [(0, 255, 96), OFF, original]
+    assert device.flash_writes == [(0, CUSTOM_EFFECT), (0, STOCK)]
+    assert not marker_path().exists()
+
+
+def test_preparing_keeps_the_users_own_custom_colors() -> None:
+    device = FakeKeyboard(effect=CUSTOM_EFFECT)
+    original = list(device.table)
+    driver = make_driver(device)
+    effect = Flash(color=RGB(255, 0, 0), duration=1)
+    state = driver.snapshot()
+    driver.prepare(state, [effect])
+    driver.play(effect)
+    driver.restore(state)
+    assert device.table == original
+    assert device.flash_writes == []

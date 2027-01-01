@@ -1,22 +1,32 @@
 """Nanoleaf (Lines and other panels) over the local REST "OpenAPI" on port 16021.
 
-Effects are played as a series of state PUTs (hue/sat once, then brightness per frame), and the
-previous state is restored from a snapshot: the named scene, or the solid hue/sat or color
-temperature, plus brightness and on/off.
+The REST API reacts after ~0.2 s and then fades for ~0.5 s even when told not to, so effects are
+streamed over UDP ("external control" v2), which shows a color within a few ms. Devices that refuse
+it get a series of state PUTs instead (hue/sat once, then brightness per frame). The previous state
+is restored from a snapshot: the named scene, or the solid hue/sat or color temperature, plus
+brightness and on/off.
 """
 
 import colorsys
+import logging
+import socket
+import struct
 import time
+from collections.abc import Callable
 from typing import Any, ClassVar
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ambient.config import DeviceConfig
 from ambient.drivers.base import Capability, DeviceState, DiscoveredDevice, Driver, DriverError
-from ambient.effects import RGB, Frame
+from ambient.effects import RGB, AnyEffect, Frame, Timeline, render, smooth
+
+log = logging.getLogger(__name__)
 
 DEFAULT_PORT = 16021
+STREAM_PORT = 60222
+STREAM_FPS = 30
 SERVICE_TYPE = "_nanoleafapi._tcp.local."
 # Effect names wrapped in '*' are pseudo-effects (a solid color, external control, ...), not
 # scenes that can be re-selected by name.
@@ -30,12 +40,22 @@ class NanoleafOptions(BaseModel):
     port: int = DEFAULT_PORT
     token: str | None = None
     timeout: float = 2.0
+    # Seconds to fade into each streamed frame; the panels switch instantly. 0 disables.
+    transition: float = Field(default=0.5, ge=0, le=5)
 
 
 def rgb_to_hsb(color: RGB, brightness: int) -> tuple[int, int, int]:
     """Nanoleaf hue (0-360), sat (0-100) and brightness. The color's value scales brightness."""
     h, s, v = colorsys.rgb_to_hsv(color.r / 255, color.g / 255, color.b / 255)
     return round(h * 360) % 360, round(s * 100), round(brightness * v)
+
+
+def state_color(state: DeviceState) -> RGB | None:
+    """The color shown in ``state`` at full brightness, or None if it isn't a plain hue/sat."""
+    if state["color_mode"] != "hs" or not state["on"]:
+        return None
+    r, g, b = colorsys.hsv_to_rgb(state["hue"] / 360, state["sat"] / 100, 1)
+    return RGB(round(r * 255), round(g * 255), round(b * 255))
 
 
 class NanoleafDriver(Driver):
@@ -53,6 +73,7 @@ class NanoleafDriver(Driver):
         config: DeviceConfig,
         *,
         transport: httpx.BaseTransport | None = None,
+        send: Callable[[bytes], object] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(device_id, config, **kwargs)
@@ -69,14 +90,23 @@ class NanoleafDriver(Driver):
             transport=transport,
         )
         self._color: RGB | None = None
+        self._send = send
+        self._socket: socket.socket | None = None
+        self._panels: list[int] = []
+        self._streaming = False
+        self._brightness = 100  # the device's own, which also dims streamed colors
 
     def close(self) -> None:
         self._client.close()
+        if self._socket is not None:
+            self._socket.close()
+            self._socket = None
 
     # --- state ---------------------------------------------------------------------------------
 
     def snapshot(self) -> DeviceState:
         info = self._request("GET", "/")
+        self._panels = _panel_ids(info)
         try:
             state = info["state"]
             snapshot: DeviceState = {
@@ -92,7 +122,45 @@ class NanoleafDriver(Driver):
             raise DriverError(f"{self.device_id}: unexpected state response: {exc!r}") from exc
         return snapshot
 
+    def prepare(self, state: DeviceState, effects: list[AnyEffect]) -> None:
+        # Entering the streaming mode takes ~0.25 s.
+        panels = self._panels or _panel_ids(self._request("GET", "/"))
+        if not panels:
+            return
+        mode = {"command": "display", "animType": "extControl", "extControlVersion": "v2"}
+        try:
+            self._request("PUT", "/effects", {"write": mode})
+        except DriverError as exc:
+            log.info("%s: can't stream, using the slower REST API (%s)", self.device_id, exc)
+            return
+        self._panels = panels
+        self._streaming = True
+        self._brightness = state["brightness"] if state["on"] else 0
+        needed = max((effect.level for effect in effects), default=0)
+        color = state_color(state)
+        if color is not None and self._brightness >= needed:
+            # Keep showing the same color until the other devices are ready too.
+            self._stream(color)
+            return
+        self._stream(RGB(0, 0, 0))
+        if self._brightness < needed:
+            # Too dim for the effect. Raised while dark, so it doesn't show.
+            self._brightness = needed
+            body = {"on": {"value": True}, "brightness": {"value": needed, "duration": 0}}
+            self._request("PUT", "/state", body)
+
+    def timeline(self, effect: AnyEffect) -> Timeline:
+        if not self._streaming:
+            return super().timeline(effect)
+        return smooth(render(effect, STREAM_FPS), self.options.transition, STREAM_FPS)
+
     def restore(self, state: DeviceState) -> None:
+        if self._streaming:
+            color = state_color(state)
+            if color is not None:
+                # Shown at once; the REST requests below then fade from it to the same color.
+                self._stream(_scale(color, state["brightness"] / max(1, self._brightness)))
+            self._streaming = False
         effect = str(state.get("effect", ""))
         if (
             state["color_mode"] == "effect"
@@ -113,7 +181,21 @@ class NanoleafDriver(Driver):
         self._request("PUT", "/state", body)
         self._color = None
 
+    def _stream(self, color: RGB) -> None:
+        if self._send is None:
+            self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._socket.connect((self.options.host, STREAM_PORT))
+            self._send = self._socket.send
+        # Per panel: id, r, g, b, w, transition time.
+        self._send(
+            struct.pack(">H", len(self._panels))
+            + b"".join(struct.pack(">HBBBBH", panel, *color, 0, 0) for panel in self._panels)
+        )
+
     def apply_frame(self, frame: Frame) -> None:
+        if self._streaming:
+            self._stream(_scale(frame.color, frame.brightness / max(1, self._brightness)))
+            return
         hue, sat, brightness = rgb_to_hsb(frame.color, frame.brightness)
         body: dict[str, Any] = {"brightness": {"value": brightness, "duration": 0}}
         if frame.color != self._color:
@@ -214,6 +296,15 @@ class NanoleafDriver(Driver):
 
     def _describe_error(self, exc: httpx.HTTPError) -> str:
         return f"can't reach {self.options.host}:{self.options.port} ({type(exc).__name__})"
+
+
+def _panel_ids(info: dict[str, Any]) -> list[int]:
+    positions = info.get("panelLayout", {}).get("layout", {}).get("positionData", [])
+    return [p["panelId"] for p in positions if p.get("panelId")]
+
+
+def _scale(color: RGB, factor: float) -> RGB:
+    return RGB(*(min(255, round(c * factor)) for c in color))
 
 
 def _prefer_ipv4(addresses: list[str]) -> str:

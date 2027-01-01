@@ -86,6 +86,7 @@ def test(
         try:
             state = driver.snapshot()
             try:
+                driver.prepare(state, [effect])
                 driver.play(effect)
             finally:
                 driver.restore(state)

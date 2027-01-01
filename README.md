@@ -44,6 +44,7 @@ devices:
     host: 192.168.1.50   # filled in by `pair`
     port: 16021
     token: "..."         # filled in by `pair`
+    transition: 0.5      # seconds to fade into each frame; 0 = sharp
 ```
 
 ### Logitech G102 / G203 LIGHTSYNC
@@ -113,6 +114,9 @@ uv run ambient uninstall-hooks
 `install-hooks` adds `<absolute path>/ambient fire` for `UserPromptSubmit` and `Stop`, next to any hooks you already have,
 and is safe to re-run. `ambient fire` reads the hook's JSON from stdin, starts a detached worker that plays the effects,
 and exits within a few tens of milliseconds, silently and always with status 0.
+
+Devices playing the same event get ready first and then start together, and return to their previous state together. A
+device that isn't ready within 2 s is left to play on its own.
 
 Each device is locked while an effect plays, so overlapping events queue up (for up to 5 s, then they're dropped) instead of
 capturing each other's flashes. The device's state before the effect is saved to `~/.cache/ambient/baseline/` until it has
