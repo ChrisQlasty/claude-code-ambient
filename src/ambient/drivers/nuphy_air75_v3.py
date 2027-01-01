@@ -156,6 +156,9 @@ class NuphyOptions(BaseModel):
     timeout: float = 1.0
     # Seconds to fade into each frame; the keys themselves switch colors instantly. 0 disables.
     transition: float = Field(default=0.25, ge=0, le=5)
+    # The LEDs show weak channels too strongly (#00ff60 looks cyan, orange looks yellow). The
+    # default was matched on video to other devices showing the same colors. 1 disables.
+    gamma: float = Field(default=2.8, ge=1, le=5)
 
 
 def scale(color: RGB, brightness: int) -> RGB:
@@ -240,12 +243,18 @@ class NuphyAir75V3Driver(Driver):
             # Not prepared. Switching effects takes a moment to verify, so it's done before the
             # effect's clock starts. The RAM table is painted first, so a stale one never shows.
             first = self.timeline(effect).frames[0]
-            self._show(scale(first.color, first.brightness))
+            self._show(self._led_color(first))
             self._enter_custom_effect()
         super().play(effect, start)
 
     def apply_frame(self, frame: Frame) -> None:
-        self._show(scale(frame.color, frame.brightness))
+        self._show(self._led_color(frame))
+
+    def _led_color(self, frame: Frame) -> RGB:
+        # Only the mix of channels is corrected, so fades keep the same curve as other devices.
+        peak = max(frame.color) or 1
+        corrected = RGB(*(round(peak * (c / peak) ** self.options.gamma) for c in frame.color))
+        return scale(corrected, frame.brightness)
 
     def restore(self, state: DeviceState) -> None:
         try:

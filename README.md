@@ -99,6 +99,7 @@ devices:
   keyboard:
     driver: nuphy_air75_v3
     transition: 0.25   # seconds to fade into each frame; 0 = sharp
+    gamma: 2.8         # corrects colors that look too pale on these LEDs; 1 = off
 ```
 
 ## Claude Code hooks
