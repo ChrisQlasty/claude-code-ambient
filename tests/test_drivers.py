@@ -1,7 +1,5 @@
 import io
 
-import pytest
-
 from ambient.config import Baseline, DeviceConfig
 from ambient.drivers import available_drivers, get_driver
 from ambient.drivers.console import ConsoleDriver
@@ -74,15 +72,3 @@ def test_play_skips_frames_when_behind_but_keeps_duration_and_last_frame() -> No
     assert applied[-1].startswith("[desk] + 0.950s")
     # Overruns by at most the last two (slow) frames instead of 20 x 0.3 s.
     assert clock.now <= 1.0 + 2 * 0.3
-
-
-def test_play_with_a_shared_start_skips_what_is_overdue_and_ends_on_time() -> None:
-    clock = FakeClock()
-    clock.sleep(1.6)
-    out = io.StringIO()
-    driver = ConsoleDriver(
-        "desk", DeviceConfig(driver="console"), out=out, sleep=clock.sleep, clock=clock
-    )
-    driver.play(Flash(color=RGB(255, 0, 0), duration=2, times=2), start=0.0)
-    assert clock() == pytest.approx(2.0)
-    assert len(out.getvalue().splitlines()) == 1

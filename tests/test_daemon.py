@@ -18,7 +18,6 @@ from ambient.daemon import __main__ as daemon_main
 from ambient.daemon.listener import AlreadyRunningError, EventListener, is_listening
 from ambient.daemon.queue import DeviceQueues
 from ambient.effects import AnyEffect, Solid
-from ambient.engine import Rendezvous
 from ambient.events import HookEvent
 
 CONSOLE = DeviceConfig(driver="console")
@@ -38,23 +37,15 @@ class Recorder:
 
     def __init__(self, result: bool = True) -> None:
         self.calls: list[tuple[str, list[AnyEffect]]] = []
-        self.syncs: list[Rendezvous | None] = []
         self.result = result
         self.release = threading.Event()
         self.release.set()
         self.started = threading.Event()
 
-    def __call__(
-        self,
-        device_id: str,
-        config: DeviceConfig,
-        effects: list[AnyEffect],
-        sync: Rendezvous | None,
-    ) -> bool:
+    def __call__(self, device_id: str, config: DeviceConfig, effects: list[AnyEffect]) -> bool:
         self.started.set()
         self.release.wait(5)
         self.calls.append((device_id, effects))
-        self.syncs.append(sync)
         return self.result
 
 
@@ -90,9 +81,7 @@ def test_queue_reports_playing_and_queued() -> None:
 
 
 def test_queue_survives_failures() -> None:
-    def broken(
-        device_id: str, config: DeviceConfig, effects: list[AnyEffect], sync: Rendezvous | None
-    ) -> bool:
+    def broken(device_id: str, config: DeviceConfig, effects: list[AnyEffect]) -> bool:
         raise RuntimeError("boom")
 
     queues = DeviceQueues(broken)
@@ -148,8 +137,6 @@ events:
     assert queues.submit_event(config, "UserPromptSubmit") == []
     queues.close(timeout=5)
     assert sorted((d, len(e)) for d, e in player.calls) == [("a", 2), ("b", 1)]
-    assert player.syncs[0] is not None
-    assert player.syncs[0] is player.syncs[1]
 
 
 def _listen(path: Path) -> tuple[EventListener, list[HookEvent], threading.Event]:

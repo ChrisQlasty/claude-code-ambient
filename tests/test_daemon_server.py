@@ -15,7 +15,6 @@ from ambient.daemon.queue import DeviceQueues
 from ambient.drivers.base import DiscoveredDevice, Driver
 from ambient.drivers.nanoleaf import NanoleafDriver
 from ambient.effects import AnyEffect
-from ambient.engine import Rendezvous
 
 CONFIG = """\
 version: 1
@@ -32,13 +31,7 @@ class Recorder:
     def __init__(self) -> None:
         self.calls: list[tuple[str, DeviceConfig, list[AnyEffect]]] = []
 
-    def __call__(
-        self,
-        device_id: str,
-        config: DeviceConfig,
-        effects: list[AnyEffect],
-        sync: Rendezvous | None,
-    ) -> bool:
+    def __call__(self, device_id: str, config: DeviceConfig, effects: list[AnyEffect]) -> bool:
         self.calls.append((device_id, config, effects))
         return True
 
